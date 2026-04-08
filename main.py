@@ -86,6 +86,42 @@ async def index_html():
     return FileResponse(base_dir / "index.html")
 
 
+@app.get("/oauth2callback")
+async def oauth2_callback(code: str = None, state: str = None, error: str = None):
+    """OAuth2 callback endpoint for workspace-mcp authorization."""
+    if error:
+        return {
+            "status": "error",
+            "message": f"Authorization failed: {error}",
+            "details": "Please try authorizing again from the chat interface."
+        }
+    
+    if not code:
+        return {
+            "status": "error",
+            "message": "No authorization code received",
+            "details": "Please try authorizing again from the chat interface."
+        }
+
+    from .oauth_service import exchange_code_for_tokens
+
+    user_id = state or "default_user"
+    token_result = await exchange_code_for_tokens(code, user_id)
+
+    if not token_result.get("success"):
+        return {
+            "status": "error",
+            "message": "Authorization code received, but token exchange failed",
+            "details": token_result.get("error", "Unknown token exchange error"),
+        }
+
+    return {
+        "status": "success",
+        "message": "Authorization successful!",
+        "details": "Google Calendar and Tasks access has been connected. You can return to the chat and try again.",
+    }
+
+
 @app.post("/submit-task", response_model=TaskResponse)
 async def submit_task(request: TaskRequest, background_tasks: BackgroundTasks):
     """Submit a task to the orchestrator agent for processing."""

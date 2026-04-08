@@ -3,6 +3,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 from dotenv import load_dotenv
 import pathlib
@@ -14,6 +15,10 @@ from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
 from mcp import StdioServerParameters
 from google.cloud import firestore
 from google.genai import types
+
+from .calendar_service import list_events
+from .oauth_service import has_valid_tokens
+from .tasks_service import list_tasks
 
 load_dotenv(dotenv_path=pathlib.Path(__file__).parent / ".env")
 
@@ -55,6 +60,55 @@ def _now() -> str:
 
 def _uid() -> str:
     return str(uuid.uuid4())[:8]
+
+
+def _build_oauth_authorize_url(user_id: str) -> str:
+    redirect_uri = os.environ.get(
+        "GOOGLE_OAUTH_REDIRECT_URI",
+        "http://localhost:8080/oauth2callback",
+    )
+    params = {
+        "client_id": OAUTH_CLIENT_ID,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": " ".join(
+            [
+                "https://www.googleapis.com/auth/calendar",
+                "https://www.googleapis.com/auth/calendar.events",
+                "https://www.googleapis.com/auth/calendar.readonly",
+                "https://www.googleapis.com/auth/tasks",
+                "https://www.googleapis.com/auth/tasks.readonly",
+                "openid",
+                "https://www.googleapis.com/auth/userinfo.email",
+                "https://www.googleapis.com/auth/userinfo.profile",
+            ]
+        ),
+        "state": user_id,
+        "access_type": "offline",
+        "prompt": "consent",
+    }
+    return f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
+
+
+def _format_events(events: list[dict]) -> str:
+    if not events:
+        return "You have no upcoming events in the next 7 days."
+    lines = ["Here are your upcoming events:"]
+    for event in events[:10]:
+        start = event.get("start", "Unknown time")
+        title = event.get("title", "Untitled event")
+        lines.append(f"- {title} — {start}")
+    return "\n".join(lines)
+
+
+def _format_tasks(tasks: list[dict]) -> str:
+    if not tasks:
+        return "You have no tasks right now."
+    lines = ["Here are your current tasks:"]
+    for task in tasks[:10]:
+        status = "done" if task.get("status") == "completed" else "pending"
+        lines.append(f"- {task.get('title', 'Untitled task')} — {status}")
+    return "\n".join(lines)
 
 
 # ── Notes tools ───────────────────────────────────────────────────────────────
@@ -204,14 +258,10 @@ def list_notes(user_id: str) -> dict:
     Returns:
         Dict with count and list of notes (id, preview, tags, date).
     """
-    docs = (
-    _NOTES
-    .where("user_id", "==", "default_user")
-    .order_by("created_at", direction=firestore.Query.DESCENDING)
-    .limit(20)
-    .stream()
-)
+    docs = _NOTES.where("user_id", "==", user_id).stream()
     notes = [d.to_dict() for d in docs]
+    notes.sort(key=lambda n: n.get("created_at", ""), reverse=True)
+    notes = notes[:20]
     return {
         "count": len(notes),
         "notes": [
@@ -293,18 +343,27 @@ _workspace_env = {
     **os.environ,
     "GOOGLE_OAUTH_CLIENT_ID":      OAUTH_CLIENT_ID,
     "GOOGLE_OAUTH_CLIENT_SECRET":  OAUTH_CLIENT_SECRET,
-    "OAUTHLIB_INSECURE_TRANSPORT": "1",
+    "OAUTHLIB_INSECURE_TRANSPORT": "0",  # Use HTTPS in production
     "WORKSPACE_MCP_PORT":          "8765",
+    # Set the redirect URI for Cloud Run (will be used by workspace-mcp for OAuth)
+    "GOOGLE_OAUTH_REDIRECT_URI":   os.environ.get("GOOGLE_OAUTH_REDIRECT_URI", "http://localhost:8080/oauth2callback"),
 }
 
-# Use Python to invoke workspace-mcp instead of uvx (which requires npm)
+# Get the path to workspace-mcp executable
+# In Cloud Run, it will be in the Python site-packages bin directory
+import shutil
 import sys
+
+_workspace_mcp_path = shutil.which("workspace-mcp")
+if not _workspace_mcp_path:
+    # Fallback: construct path from sys.prefix (venv location)
+    _workspace_mcp_path = os.path.join(os.path.dirname(sys.executable), "workspace-mcp")
 
 calendar_mcp = McpToolset(
     connection_params=StdioConnectionParams(
         server_params=StdioServerParameters(
-            command=sys.executable,
-            args=["-m", "workspace_mcp.server", "--single-user", "--tools", "calendar"],
+            command=_workspace_mcp_path or "workspace-mcp",
+            args=["--single-user", "--tools", "calendar"],
             env=_workspace_env,
         ),
         timeout=30,
@@ -314,8 +373,8 @@ calendar_mcp = McpToolset(
 tasks_mcp = McpToolset(
     connection_params=StdioConnectionParams(
         server_params=StdioServerParameters(
-            command=sys.executable,
-            args=["-m", "workspace_mcp.server", "--single-user", "--tools", "tasks"],
+            command=_workspace_mcp_path or "workspace-mcp",
+            args=["--single-user", "--tools", "tasks"],
             env=_workspace_env,
         ),
         timeout=30,
@@ -432,6 +491,27 @@ async def handle_chat_message(user_id: str, message: str, conversation_history: 
         Response from the root agent
     """
     try:
+        lower_message = message.lower()
+        is_calendar_request = any(word in lower_message for word in ["calendar", "event", "meeting", "schedule"])
+        is_task_request = any(word in lower_message for word in ["task", "todo", "to-do"])
+
+        if is_calendar_request or is_task_request:
+            if not await has_valid_tokens(user_id):
+                auth_url = _build_oauth_authorize_url(user_id)
+                return (
+                    "Google access is not connected yet.\n"
+                    f"[Authorize Calendar and Tasks]({auth_url})\n"
+                    "After approving access, send your request again."
+                )
+
+            if is_calendar_request and any(word in lower_message for word in ["show", "list", "what", "upcoming", "today", "tomorrow"]):
+                events = await list_events(user_id)
+                return _format_events(events)
+
+            if is_task_request and any(word in lower_message for word in ["show", "list", "what"]):
+                tasks = await list_tasks(user_id)
+                return _format_tasks(tasks)
+
         # Build context from conversation history
         context = ""
         if conversation_history:
